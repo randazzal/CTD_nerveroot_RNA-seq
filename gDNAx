@@ -1,0 +1,653 @@
+#!/bin/bash
+
+#SBATCH --job-name=gDNAx
+#SBATCH --partition=compute
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=32G
+#SBATCH --time=08:00:00
+
+set -euo pipefail
+
+# ============================================================
+# Assessment of potential genomic DNA contamination
+# Short-read RNA-seq: nerve-root samples
+#
+# Software:
+#   gDNAx       v1.8.2
+#   txdbmaker   v1.6.2
+#   R           v4.5.3
+#   Bioconductor v3.22
+#   samtools    v1.10
+#
+# Reference: GRCh38 / GENCODE v39
+#
+# Usage:
+#   bash gDNAx.sh prepare
+#   bash gDNAx.sh submit
+#   bash gDNAx.sh plot
+# ============================================================
+
+# ------------------------------------------------------------
+# 1. Input and output paths
+# ------------------------------------------------------------
+
+OUT="/path/to/gDNAx_analysis"
+BAMDIR="/path/to/aligned_bam_files"
+GTF="/path/to/gencode.v39.annotation.gtf"
+
+CONDA_SH="/path/to/miniconda3/etc/profile.d/conda.sh"
+CONDA_ENV="gdnax"
+
+TXDB="$OUT/gencode.v39.hg38.TxDb.sqlite"
+MANIFEST="$OUT/samples.tsv"
+
+TARGET=500000
+SEED=42
+
+# Replace with corresponding BAM sample identifiers.
+
+CONTROLS=(
+    Control_01
+    Control_02
+    Control_03
+    Control_04
+)
+
+PATIENTS=(
+    Patient_01
+    Patient_02
+    Patient_03
+    Patient_04
+    Patient_05
+    Patient_06
+    Patient_07
+    Patient_08
+    Patient_09
+    Patient_10
+    Patient_11
+)
+
+mkdir -p "$OUT"/{logs,results,tmp,plots}
+
+# ============================================================
+# 2. Construct reference transcript database
+# ============================================================
+
+if [[ "${1:-}" == "prepare" ]]; then
+
+    source "$CONDA_SH"
+    conda activate "$CONDA_ENV"
+
+    # Generate sample manifest
+
+    printf 'sample\tgroup\n' > "$MANIFEST"
+
+    for s in "${CONTROLS[@]}"; do
+        printf '%s\tControl\n' "$s" >> "$MANIFEST"
+    done
+
+    for s in "${PATIENTS[@]}"; do
+        printf '%s\tPatient\n' "$s" >> "$MANIFEST"
+    done
+
+    # Validate input BAM files
+
+    while read -r sample group; do
+        test -s "$BAMDIR/${sample}_Aligned.out_sorted.bam"
+    done < <(tail -n +2 "$MANIFEST")
+
+    BAM="$BAMDIR/${CONTROLS[0]}_Aligned.out_sorted.bam"
+
+    Rscript --vanilla - "$GTF" "$BAM" "$TXDB" <<'RS'
+
+suppressPackageStartupMessages({
+    library(txdbmaker)
+    library(AnnotationDbi)
+    library(Rsamtools)
+    library(GenomicFeatures)
+})
+
+args <- commandArgs(trailingOnly = TRUE)
+
+gtf <- args[1]
+bam <- args[2]
+output <- args[3]
+
+# Extract chromosome lengths from BAM header
+
+targets <- scanBamHeader(bam)[[1]]$targets
+
+chrom_info <- Seqinfo(
+    seqnames = names(targets),
+    seqlengths = as.integer(targets),
+    isCircular = names(targets) == "chrM",
+    genome = "hg38"
+)
+
+# Construct TxDb
+
+txdb <- makeTxDbFromGFF(
+    file = gtf,
+    format = "gtf",
+    organism = "Homo sapiens",
+    taxonomyId = 9606,
+    chrominfo = chrom_info
+)
+
+saveDb(txdb, output)
+
+db <- loadDb(output)
+
+stopifnot(
+    !anyNA(seqlengths(db)),
+    all(genome(db) == "hg38")
+)
+
+print(db)
+print(seqinfo(db))
+
+sessionInfo()
+
+RS
+
+    echo "Reference preparation completed."
+
+# ============================================================
+# 3. Submit SLURM array
+# ============================================================
+
+elif [[ "$1" == "submit" ]]; then
+
+    test -s "$MANIFEST"
+    test -s "$TXDB"
+
+    NSAMPLES=$(awk 'END {print NR-1}' "$MANIFEST")
+
+    SCRIPT=$(readlink -f "$0")
+
+    sbatch \
+        --array="1-${NSAMPLES}%4" \
+        --output="$OUT/logs/gDNAx_%A_%a.out" \
+        --error="$OUT/logs/gDNAx_%A_%a.err" \
+        "$SCRIPT" run
+
+# ============================================================
+# 4. Random subsampling and gDNAx diagnostics
+# ============================================================
+
+elif [[ "$1" == "run" ]]; then
+
+    module load samtools/1.10
+
+    source "$CONDA_SH"
+    conda activate "$CONDA_ENV"
+
+    read -r SAMPLE GROUP < <(
+        sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$MANIFEST"
+    )
+
+    BAM="$BAMDIR/${SAMPLE}_Aligned.out_sorted.bam"
+
+    test -s "$BAM"
+    test -s "$TXDB"
+
+    samtools quickcheck -v "$BAM"
+
+    echo "Sample: $SAMPLE"
+    echo "Group: $GROUP"
+
+    # Count mapped primary first mates
+
+    N=$(samtools view -c -f 65 -F 2308 "$BAM")
+
+    if [[ "$N" -eq 0 ]]; then
+        echo "ERROR: No eligible alignments."
+        exit 1
+    fi
+
+    TMPDIR_JOB=$(mktemp -d "$OUT/tmp/${SAMPLE}.XXXXXX")
+
+    trap 'rm -rf -- "$TMPDIR_JOB"' EXIT
+
+    SUBBAM="$TMPDIR_JOB/${SAMPLE}.bam"
+
+    # Randomly sample approximately 500,000 templates
+    # while preserving paired-end reads.
+
+    if [[ "$N" -gt "$TARGET" ]]; then
+
+        FRACTION=$(awk -v n="$N" -v t="$TARGET" \
+            'BEGIN {printf "%.9f", t/n}')
+
+        SUBSEED="${SEED}.${FRACTION#0.}"
+
+        samtools view -@ 1 -b \
+            -s "$SUBSEED" \
+            -o "$SUBBAM" \
+            "$BAM"
+
+    else
+
+        FRACTION=1
+
+        samtools view -@ 1 -b \
+            -o "$SUBBAM" \
+            "$BAM"
+
+    fi
+
+    samtools quickcheck -v "$SUBBAM"
+    samtools index "$SUBBAM"
+
+    NREC=$(samtools view -c "$SUBBAM")
+
+    NPAIR=$(samtools view -c -f 65 -F 2308 "$SUBBAM")
+
+    # Run gDNAx
+
+    Rscript --vanilla - \
+        "$SAMPLE" "$GROUP" "$SUBBAM" "$TXDB" \
+        "$OUT" "$N" "$NREC" "$NPAIR" "$FRACTION" <<'RS'
+
+suppressPackageStartupMessages({
+    library(gDNAx)
+    library(GenomicFeatures)
+    library(AnnotationDbi)
+})
+
+args <- commandArgs(trailingOnly = TRUE)
+
+sample <- args[1]
+group <- args[2]
+bam <- args[3]
+txdb <- loadDb(args[4])
+out <- args[5]
+
+n_original <- as.numeric(args[6])
+n_records <- as.numeric(args[7])
+n_sampled <- as.numeric(args[8])
+fraction <- as.numeric(args[9])
+
+dx <- gDNAdx(
+    bam,
+    txdb,
+    singleEnd = FALSE,
+    stdChrom = TRUE,
+    yieldSize = as.integer(n_records + 1),
+    useRMSK = FALSE,
+    verbose = TRUE
+)
+
+# Export alignment diagnostics
+
+diagnostics <- as.data.frame(getDx(dx))
+
+stopifnot(nrow(diagnostics) == 1)
+
+diagnostics <- cbind(
+    sample = sample,
+    group = group,
+    original_primary_first_mates = n_original,
+    sampled_primary_first_mates = n_sampled,
+    sampled_alignment_records = n_records,
+    sampling_fraction = fraction,
+    diagnostics
+)
+
+write.table(
+    diagnostics,
+    file.path(
+        out, "results",
+        paste0(sample, "_diagnostics.tsv")
+    ),
+    sep = "\t",
+    quote = FALSE,
+    row.names = FALSE
+)
+
+# Export strandedness diagnostics
+
+strand <- as.data.frame(strandedness(dx))
+
+strand <- cbind(
+    sample = sample,
+    group = group,
+    strand
+)
+
+write.table(
+    strand,
+    file.path(
+        out, "results",
+        paste0(sample, "_strandedness.tsv")
+    ),
+    sep = "\t",
+    quote = FALSE,
+    row.names = FALSE
+)
+
+print(diagnostics)
+sessionInfo()
+
+RS
+
+    echo "Successfully completed: $SAMPLE"
+
+# ============================================================
+# 5. Statistical analysis and visualization
+# ============================================================
+
+elif [[ "$1" == "plot" ]]; then
+
+    python3 - "$OUT" <<'PY'
+
+import sys
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from pathlib import Path
+from itertools import combinations
+from scipy.stats import rankdata
+from statsmodels.stats.multitest import multipletests
+from matplotlib.patches import Patch
+
+ROOT = Path(sys.argv[1])
+OUT = ROOT / "plots"
+
+files = sorted(
+    (ROOT / "results").glob("*_diagnostics.tsv")
+)
+
+df = pd.concat(
+    [pd.read_csv(f, sep="\t") for f in files],
+    ignore_index=True
+)
+
+metrics = ["IGC", "INT", "SCJ", "SCE", "JNC"]
+
+# Validate independent samples
+
+assert len(df) == 15
+assert df["sample"].is_unique
+assert sum(df["group"] == "Control") == 4
+assert sum(df["group"] == "Patient") == 11
+assert np.isfinite(df[metrics].values).all()
+
+meta = pd.read_csv(ROOT / "samples.tsv", sep="\t")
+
+assert set(df["sample"]) == set(meta["sample"])
+
+# ------------------------------------------------------------
+# Exact two-sided Wilcoxon rank-sum test
+# ------------------------------------------------------------
+
+def wilcoxon_exact(x, y):
+
+    x = np.asarray(x)
+    y = np.asarray(y)
+
+    n1, n2 = len(x), len(y)
+
+    ranks = rankdata(np.concatenate([x, y]))
+
+    W = ranks[:n1].sum()
+
+    expected = n1 * (n1 + n2 + 1) / 2
+
+    null = np.array([
+        ranks[list(idx)].sum()
+        for idx in combinations(range(n1 + n2), n1)
+    ])
+
+    p = np.mean(
+        np.abs(null - expected) >=
+        np.abs(W - expected)
+    )
+
+    return W, p
+
+
+results = []
+
+for metric in metrics:
+
+    ctrl = df.loc[
+        df["group"] == "Control", metric
+    ].values
+
+    pat = df.loc[
+        df["group"] == "Patient", metric
+    ].values
+
+    W, p = wilcoxon_exact(ctrl, pat)
+
+    results.append({
+        "Metric": metric,
+        "Control_n": len(ctrl),
+        "Patient_n": len(pat),
+        "Control_median": np.median(ctrl),
+        "Patient_median": np.median(pat),
+        "Wilcoxon_W": W,
+        "PValue": p
+    })
+
+stats = pd.DataFrame(results)
+
+# Benjamini-Hochberg correction across five metrics
+
+stats["FDR"] = multipletests(
+    stats["PValue"],
+    method="fdr_bh"
+)[1]
+
+stats.to_csv(
+    OUT / "gDNAx_Wilcoxon_statistics.tsv",
+    sep="\t",
+    index=False
+)
+
+print(stats.round(4).to_string(index=False))
+
+# ------------------------------------------------------------
+# Publication figure
+# ------------------------------------------------------------
+
+plt.rcParams.update({
+    "font.family": "DejaVu Sans",
+    "font.size": 12,
+    "axes.linewidth": 1.3,
+    "pdf.fonttype": 42,
+    "ps.fonttype": 42,
+    "figure.facecolor": "white",
+    "axes.facecolor": "white"
+})
+
+colors = {
+    "Control": "#BDBDBD",
+    "Patient": "#8126A6"
+}
+
+labels = [
+    "Intergenic",
+    "Intronic",
+    "Splice-compatible\njunction",
+    "Splice-compatible\nexonic",
+    "Junction-\ncontaining"
+]
+
+fig, ax = plt.subplots(figsize=(10, 5))
+
+rng = np.random.RandomState(42)
+
+centers = np.arange(len(metrics)) * 1.25
+
+for i, metric in enumerate(metrics):
+
+    center = centers[i]
+
+    for group, offset in [
+        ("Control", -0.22),
+        ("Patient", 0.22)
+    ]:
+
+        values = df.loc[
+            df["group"] == group, metric
+        ].values
+
+        pos = center + offset
+        color = colors[group]
+
+        ax.boxplot(
+            values,
+            positions=[pos],
+            widths=0.39,
+            patch_artist=True,
+            manage_ticks=False,
+            whis=(0, 100),
+            showfliers=False,
+
+            boxprops=dict(
+                facecolor=color,
+                edgecolor="#333333",
+                linewidth=1.4
+            ),
+
+            medianprops=dict(
+                color="#222222",
+                linewidth=2
+            ),
+
+            whiskerprops=dict(
+                color="#333333",
+                linewidth=1.3
+            ),
+
+            capprops=dict(
+                color="#333333",
+                linewidth=1.3
+            )
+        )
+
+        jitter = rng.uniform(
+            -0.055, 0.055, len(values)
+        )
+
+        ax.scatter(
+            pos + jitter,
+            values,
+            s=40,
+            facecolor=color,
+            edgecolor="#222222",
+            linewidth=0.8,
+            zorder=5
+        )
+
+    # Display raw Wilcoxon P-values
+
+    p = stats.loc[
+        stats["Metric"] == metric,
+        "PValue"
+    ].iloc[0]
+
+    ymax = df[metric].max() + 3
+
+    x1 = center - 0.22
+    x2 = center + 0.22
+
+    ax.plot(
+        [x1, x1, x2, x2],
+        [ymax, ymax+1.2, ymax+1.2, ymax],
+        color="#222222",
+        linewidth=1.1
+    )
+
+    ax.text(
+        center,
+        ymax+2,
+        r"$P$ = {:.3f}".format(p),
+        ha="center",
+        va="bottom",
+        fontsize=11
+    )
+
+ax.set_xticks(centers)
+ax.set_xticklabels(labels, fontsize=11)
+
+ax.set_ylabel("Alignments (%)", fontsize=13)
+
+ax.set_ylim(0, 68)
+ax.set_yticks(np.arange(0, 61, 10))
+
+ax.set_xlim(
+    centers[0]-0.65,
+    centers[-1]+0.65
+)
+
+ax.spines["top"].set_visible(False)
+ax.spines["right"].set_visible(False)
+
+ax.tick_params(axis="x", length=0, pad=10)
+
+ax.tick_params(
+    axis="y",
+    direction="out",
+    length=4,
+    width=1.2,
+    labelsize=11
+)
+
+ax.legend(
+    handles=[
+        Patch(
+            facecolor=colors["Control"],
+            edgecolor="#333333",
+            label="Control (n = 4)"
+        ),
+        Patch(
+            facecolor=colors["Patient"],
+            edgecolor="#333333",
+            label="Patient (n = 11)"
+        )
+    ],
+    loc="upper center",
+    bbox_to_anchor=(0.5, 1.10),
+    ncol=2,
+    frameon=False,
+    fontsize=12,
+    handlelength=1.6,
+    columnspacing=2
+)
+
+fig.tight_layout()
+
+fig.savefig(
+    OUT / "gDNAx_boxplot.pdf",
+    bbox_inches="tight",
+    facecolor="white"
+)
+
+fig.savefig(
+    OUT / "gDNAx_boxplot.png",
+    dpi=600,
+    bbox_inches="tight",
+    facecolor="white"
+)
+
+plt.close(fig)
+
+PY
+
+    echo "Statistical analysis and plotting completed."
+
+else
+
+    echo "Usage:"
+    echo "  bash gDNAx.sh prepare"
+    echo "  bash gDNAx.sh submit"
+    echo "  bash gDNAx.sh plot"
+    exit 1
+
+fi
