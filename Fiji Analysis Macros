@@ -1,0 +1,70 @@
+// Batch measurement of thresholded area fraction
+// Select the folder containing your images.
+inputDir = getDirectory("Choose the input image folder");
+if (inputDir == "")
+    exit("No input folder selected.");
+
+// Select the folder where results and masks will be saved.
+outputDir = getDirectory("Choose the output folder");
+if (outputDir == "")
+    exit("No output folder selected.");
+
+list = getFileList(inputDir);
+
+// Clear measurements from any previous run.
+if (isOpen("Results")) {
+    selectWindow("Results");
+    run("Clear Results");
+}
+
+// Measure area and area fraction, limiting area to the threshold.
+run("Set Measurements...", "area area_fraction limit display redirect=None decimal=3");
+
+// Create masks with a black background and white foreground.
+setOption("BlackBackground", true);
+
+// Hide image windows while processing.
+setBatchMode(true);
+processed = 0;
+
+for (i = 0; i < list.length; i++) {
+    filename = list[i];
+    lowerName = toLowerCase(filename);
+
+    if (endsWith(lowerName, ".tiff"){
+
+        open(inputDir + filename);
+
+        // Select bright signal against a dark background.
+        setThreshold(XXX, 65535);
+
+        // Record the measurement.
+        run("Measure");
+
+        // Convert the threshold to a mask and save it as PNG.
+        run("Convert to Mask");
+        dot = lastIndexOf(filename, ".");
+        baseName = substring(filename, 0, dot);
+        saveAs("PNG", outputDir + "Mask_" + baseName + ".png");
+
+        close();
+        processed++;
+    }
+}
+
+// Show windows again.
+setBatchMode(false);
+
+if (processed == 0) {
+    showMessage("No images found",
+        "No supported image files were found in the selected input folder.");
+    exit();
+}
+
+// Save the measurements table as a CSV file.
+selectWindow("Results");
+saveAs("Results", outputDir + "Batch_Area_Fraction_Results.csv");
+
+showMessage("Finished",
+    "Processed " + processed + " image(s).\n" +
+    "Results and masks were saved to:\n" + outputDir);
